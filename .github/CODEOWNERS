@@ -180,3 +180,6 @@
 
 # Runtimes
 /runtimes/                                                            @atgutier @saleelk
+
+# Python bindings exported from hip-python; change them there.
+/bindings/python/                                                     @lnarasim-amd @domcharrier

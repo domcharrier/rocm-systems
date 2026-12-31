@@ -114,6 +114,9 @@ common = [
     # Vendored API headers are not yet integrated into TheRock builds.
     "runtimes/api-headers/*",
 
+    # Python bindings exported from HIP Python; TheRock does not build them yet.
+    "bindings/python/*",
+
     # rocm-trace is not yet part of a TheRock build: HIP uses it only with
     # HIP_ENABLE_ROCM_TRACE, which TheRock does not set. Remove this when it does.
     "shared/rocm-trace/*",
