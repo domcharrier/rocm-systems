@@ -1,0 +1,201 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Regenerates one package group's Python bindings (bindings/python/) with
+# hip-python-generate from ROCm/hip-python, against TheRock's nightly ROCm
+# Python SDK with this repository's headers laid over it: no ROCm build, no
+# GPU. Called by the per-group python-bindings-<group>.yml.
+#   report: fail if the headers no longer generate bindings that Cython
+#     translates; the drift against the committed bindings is only reported.
+#   update: regenerate and open (or update) one PR per group when the
+#     bindings changed.
+# Either way, a module left out because its header does not compile as C
+# fails the run (see bindings/python/<package>/UNAVAILABLE_MODULES.md); an
+# update still opens the PR with the remaining modules.
+name: Python bindings
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: Package group (systems, compiler, libraries)
+        required: true
+        type: string
+      mode:
+        description: report, or update to open the regeneration PR
+        required: true
+        type: string
+      header-paths:
+        description: Sparse-checkout patterns of the headers the group binds
+        required: false
+        type: string
+        default: ''
+      llvm-sha:
+        description: llvm-project commit (compiler group); empty for TheRock's amd-llvm pin
+        required: false
+        type: string
+        default: ''
+      generator-repo:
+        description: Repository of hip-python-generate; empty for GENERATOR_REPO
+        required: false
+        type: string
+        default: ''
+      generator-ref:
+        description: Commit of hip-python-generate; empty for GENERATOR_REF
+        required: false
+        type: string
+        default: ''
+    secrets:
+      # Only the update path uses them, to open the PR.
+      APP_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # Bump on purpose: a generator change must not fail unrelated header PRs.
+  GENERATOR_REPO: ROCm/hip-python
+  GENERATOR_REF: 6a2e5145b38f4d498d3cf298362636776fe15930
+  # Any GPU family's index carries the headers; the bindings hold no device code.
+  SDK_INDEX_URL: https://rocm.nightlies.amd.com/v2/gfx94X-dcgpu/
+
+jobs:
+  generate:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout the headers and the committed bindings
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bindings/python/
+            ${{ inputs.header-paths }}
+
+      - name: Checkout hip-python-generate
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ inputs.generator-repo || env.GENERATOR_REPO }}
+          ref: ${{ inputs.generator-ref || env.GENERATOR_REF }}
+          path: generator
+          persist-credentials: false
+
+      # The libraries group cimports rocm-bindings-core and -hip, which
+      # rocm-systems carries.
+      - name: Checkout the rocm-systems bindings
+        if: inputs.group == 'libraries'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ROCm/rocm-systems
+          ref: develop
+          path: rocm-systems
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bindings/python/rocm-bindings-core/src/
+            /bindings/python/rocm-bindings-hip/src/
+
+      - name: Resolve the llvm-project commit
+        id: llvm
+        if: inputs.group == 'compiler'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLVM_SHA: ${{ inputs.llvm-sha }}
+        run: |
+          if [ -z "${LLVM_SHA}" ]; then
+            LLVM_SHA="$(gh api repos/ROCm/TheRock/contents/compiler/amd-llvm --jq .sha)"
+            echo "TheRock's amd-llvm pin: ${LLVM_SHA}"
+          fi
+          echo "sha=${LLVM_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout llvm-project
+        if: inputs.group == 'compiler'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ROCm/llvm-project
+          ref: ${{ steps.llvm.outputs.sha }}
+          path: llvm-project
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          # Clang's Python bindings parse the headers and ship in the compiler
+          # package; the C headers are laid over the SDK's.
+          sparse-checkout: |
+            /LICENSE.TXT
+            /clang/bindings/python/clang/
+            /clang/include/clang-c/
+            /llvm/include/llvm-c/
+            /amd/comgr/include/
+            /amd/comgr/VERSION.txt
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the ROCm SDK and hip-python-generate
+        run: |
+          python -m pip install --pre --index-url "${SDK_INDEX_URL}" 'rocm[libraries,devel]'
+          python -m pip install ./generator/tools/interfacegen ./generator/tools/hip-python-generate
+          python -m rocm_sdk version
+
+      - name: Regenerate the bindings
+        id: regenerate
+        env:
+          GROUP: ${{ inputs.group }}
+          MODE: ${{ inputs.mode }}
+          LLVM_SHA: ${{ steps.llvm.outputs.sha }}
+        run: |
+          args=("${GROUP}" --repo repo --mode "${MODE}" --overlay-headers)
+          if [ "${GROUP}" = compiler ]; then
+            args+=(--llvm-project-dir llvm-project --llvm-sha "${LLVM_SHA}")
+          fi
+          if [ -d rocm-systems/bindings/python ]; then
+            for src in rocm-systems/bindings/python/*/src; do
+              args+=(--cython-include "${src}")
+            done
+          fi
+          set +e
+          python generator/ci/therock/regenerate_bindings.py "${args[@]}"
+          status=$?
+          set -e
+          echo "status=${status}" >> "${GITHUB_OUTPUT}"
+          # 2: only modules left out; the PR below still carries the rest.
+          [ "${status}" -ne 1 ]
+
+      - name: Get the bot token
+        id: app-token
+        if: inputs.mode == 'update' && github.repository_owner == 'ROCm'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          # client-id also takes the numeric App ID stored in APP_ID.
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Open or update the regeneration PR
+        if: steps.app-token.outcome == 'success'
+        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        with:
+          path: repo
+          token: ${{ steps.app-token.outputs.token }}
+          branch: python-bindings/regenerate-${{ inputs.group }}
+          base: develop
+          add-paths: bindings/python/**
+          commit-message: 'chore(${{ inputs.group }}): regenerate the Python bindings'
+          title: 'chore(${{ inputs.group }}): regenerate the Python bindings'
+          body: |
+            Regenerated the ${{ inputs.group }} packages in `bindings/python/` from the `develop` headers with
+            [hip-python-generate@${{ inputs.generator-ref || env.GENERATOR_REF }}](https://github.com/${{ inputs.generator-repo || env.GENERATOR_REPO }}/tree/${{ inputs.generator-ref || env.GENERATOR_REF }})
+            and TheRock's nightly ROCm Python SDK.${{ steps.llvm.outputs.sha && format(' Clang''s Python bindings and the LLVM headers are at llvm-project `{0}`.', steps.llvm.outputs.sha) || '' }}
+            ${{ steps.regenerate.outputs.status == '2' && 'Some modules are left out because their header does not compile as C; see `UNAVAILABLE_MODULES.md`.' || '' }}
+
+            Opened by the [${{ github.workflow }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) workflow; it updates this PR until it is merged.
+          delete-branch: true
+
+      - name: Fail on modules left out
+        if: steps.regenerate.outputs.status == '2'
+        run: |
+          echo "::error::Modules were left out because their header does not compile as C; see the job summary."
+          exit 1

@@ -75,6 +75,7 @@ common = [
     ".github/workflows/pr-merge-sync-patches*.yml",
     ".github/workflows/pr-org-label.yml",
     ".github/workflows/pre-formatting.yml",
+    ".github/workflows/python-bindings*.yml",
     ".github/workflows/resolve-ci-config-tests.yml",
     ".github/workflows/systems-pr-bot.yml",
     ".github/workflows/update-docs.yml",
@@ -113,6 +114,9 @@ common = [
 
     # Vendored API headers are not yet integrated into TheRock builds.
     "runtimes/api-headers/*",
+
+    # Python bindings exported from HIP Python; TheRock does not build them yet.
+    "bindings/python/*",
 
     # rocm-trace is not yet part of a TheRock build: HIP uses it only with
     # HIP_ENABLE_ROCM_TRACE, which TheRock does not set. Remove this when it does.

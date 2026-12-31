@@ -1,0 +1,61 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Python bindings of the compiler group (rocm-bindings-compiler: comgr,
+# llvm-c and Clang's Python bindings): see python-bindings.yml. The headers
+# live in ROCm/llvm-project, so two dispatches drive it:
+#   llvm-headers-changed (llvm-project, push to amd-staging on the watched
+#     headers): report only, at the pushed commit; an early warning that the
+#     next amd-llvm pin bump will change or break the bindings.
+#   amd-llvm-pin-changed (TheRock, push to main moving compiler/amd-llvm):
+#     regenerate at the new pin and open (or update) the PR.
+# The daily schedule regenerates at TheRock's current pin, in case a dispatch
+# was missed; it does nothing when the committed bindings already follow it.
+name: Python bindings (compiler)
+
+on:
+  pull_request:
+    paths:
+      - 'bindings/python/rocm-bindings-compiler/**'
+      - '.github/workflows/python-bindings-compiler.yml'
+      - '.github/workflows/python-bindings.yml'
+  repository_dispatch:
+    types: [llvm-headers-changed, amd-llvm-pin-changed]
+  schedule:
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+    inputs:
+      llvm-sha:
+        description: llvm-project commit (empty for TheRock's amd-llvm pin)
+        required: false
+        type: string
+      generator-repo:
+        description: Repository of hip-python-generate (empty for the pinned one)
+        required: false
+        type: string
+      generator-ref:
+        description: Commit of hip-python-generate (empty for the pinned one)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.action || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bindings:
+    # Forks neither run it nor hold the App secrets.
+    if: github.repository_owner == 'ROCm'
+    uses: ./.github/workflows/python-bindings.yml
+    with:
+      group: compiler
+      mode: ${{ (github.event_name == 'pull_request' || github.event.action == 'llvm-headers-changed') && 'report' || 'update' }}
+      llvm-sha: ${{ github.event.client_payload.sha || inputs.llvm-sha || '' }}
+      generator-repo: ${{ inputs.generator-repo || '' }}
+      generator-ref: ${{ inputs.generator-ref || '' }}
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

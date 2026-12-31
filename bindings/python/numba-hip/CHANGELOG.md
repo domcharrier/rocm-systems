@@ -1,0 +1,529 @@
+# numba-hip 0.3.0
+
+* **Atomics take an array and an index, as in Numba CUDA.** The device
+  library generator treated every pointer parameter as an extra return
+  value, so `hip.atomic.add` typed as `(int32,) -> UniTuple(int32 x 2)`
+  and `hip.atomic.add(out, k, val)` could not be called at all. A new
+  `PTR_PARM_RULES` table in `typing_lowering.hipdevicelib.hipdevicelib`
+  prescribes per C function name and parameter position how a pointer
+  parameter is exposed; the atomics select `ARRAY_INDEX`, which exposes
+  the pointer as an array plus an index into it and returns the old
+  value. Arrays of any dimensionality work, indexed by an int or a tuple
+  of ints, including Fortran-ordered and strided targets and
+  `shared.array`. The default for every other pointer parameter is
+  unchanged.
+* **Breaking:** `hip.atomic.and_` and `hip.atomic.or_` replace
+  `hip.atomic.and` and `hip.atomic.or`, which no Python expression could
+  address. The spelling matches Numba CUDA.
+* `hip.atomic.nanmax`, `hip.atomic.nanmin` and
+  `hip.atomic.compare_and_swap` complete the set of Numba CUDA atomics.
+  HIP declares no device function for them, so they are written in HIP
+  C++ and appended to the device library source, which gives them a
+  signature, a stub and bitcode through the same machinery as every HIP
+  function. `nanmax` and `nanmin` treat NaN as a missing value on
+  `float32` and `float64` and are `max` and `min` on integers;
+  `compare_and_swap(ary, old, val)` takes no index and addresses
+  `ary[0]`, as in Numba CUDA, which a second pointer rule
+  (`ARRAY_FIRST_ELEMENT`) expresses.
+* Signed integer arrays work with `add`, `sub`, `and_`, `or_`, `xor`,
+  `exch` and `cas` even where HIP declares only the unsigned overload,
+  which covers `int64` — numpy's default integer type — for all of them
+  and `int16` for `cas`. Two's complement makes the result bit pattern of
+  these operations independent of signedness, so the signed variants are
+  generated as HIP C++ overloads that delegate to the unsigned one on a
+  reinterpreted address, which keeps their signatures coming from the
+  parser like every other device function's. A probe against the HIPRTC
+  runtime header decides what to generate, so a variant HIP starts
+  declaring itself takes precedence. `max` and `min` compare, and use the
+  signed overloads HIP declares itself.
+* `hip.sincos` and `hip.modf` faulted the device and `hip.frexp` and
+  `hip.remquo` raised `AttributeError: 'Integer' object has no attribute
+  'ty'`. The call generator was chosen by the result type, which cannot
+  tell whether the wrapper takes pointers, declared the wrapper as
+  returning the tuple Python sees rather than what the C function
+  returns, and read a non-existent attribute. All four now agree with
+  numpy.
+* `numba.hip.set_hip_extensions` works. Registering HIP C++ with the
+  device library raised `ValueError: too many values to unpack` before
+  reaching `HIPDeviceLib.reload`, which is declared as an instance method
+  taking `cls` and raised `TypeError` in turn. Behind those, the stubs
+  were built from the previous source, the new ones were never registered
+  as attributes of the `numba.hip` module, a context created earlier
+  never saw them, and the cleared filesystem cache was left unwritable.
+  A `float __attribute__((device)) f(float)` appended through this API is
+  now callable as `hip.f` from a kernel, including in the same process as
+  an already compiled one, and `tests/numba-hip/hippy/test_hip_extensions.py`
+  keeps it that way.
+* An extension function whose name starts with `atomic`, `safeAtomic` or
+  `unsafeAtomic` gets the array-plus-index form of the HIP atomics. Its
+  operands keep the types of its C signature, and it may take none. A
+  stub that mixes such variants with ones of another shape logs a
+  warning and keeps only the others, which one template could not type
+  together.
+* The device library bitcode cache in `/tmp` was keyed by GPU
+  architecture and LLVM version only, so bitcode compiled from a
+  different HIP source was read back as if it matched. A kernel calling a
+  device function that the cached bitcode does not carry then failed to
+  link with `undefined symbol: NUMBA_HIP_...`. This hit every numba-hip
+  upgrade on a host with a warm cache. The key now also holds a digest of
+  the HIP source the bitcode was compiled from.
+* **An overview of the device function stubs.** What a Numba HIP program
+  may call is decided at import time, by parsing HIP C++ and mapping each
+  overloaded variant onto a Numba signature, and the outcome was only
+  visible in a debug log. `numba.hip.dump_stubs_rst` writes it out: the
+  signature of every callable variant, how its pointer parameters are
+  exposed, the C function behind it, and the variants that have no
+  signature, with the reason. The generated page is the documentation's
+  `numba-hip (numba.hip)` section, at
+  `docs_src/numba_api/device_functions.rst`, and is regenerated by
+  `ci/docs/generate-numba-hip-stub-overview.sh`, which `--check` compares
+  against. `numba.hip.dump_device_lib_llvm` writes the LLVM the stubs are
+  lowered to, for any architecture `amdgcn.ISA_INFOS` knows, with or
+  without a matching GPU.
+* The HIP C++ the device library is parsed and compiled from moved out of
+  `HIPDeviceLib` into `typing_lowering.hipdevicelib.hipextensions`, so
+  adding a device function is an edit in one module next to the ones
+  already there. `numba.hip.set_hip_extensions` and
+  `numba.hip.current_hip_extensions` read and write it there.
+* `normalize_indices` joins the vendored `numba.hip.api_util`, mirroring
+  the upstream Numba CUDA helper.
+* Documentation: a grid-wide reduction built on atomics, beside the
+  existing single-block shared memory reduction.
+* **Half precision works.** The data model raised `NotImplementedError`
+  for `float16`, so a kernel could not take a half array, hold a half
+  value, or reach the device functions HIP declares over `_Float16` —
+  `hip.fma` and `hip.pow` carried half signatures that nothing could
+  call. `float16` is now an LLVM `half`, which AMDGCN has natively, so
+  no integer carrier and no inline assembly are involved.
+* **112 half device functions became callable.** HIP declares its half
+  math over `__half`, a C++ struct wrapping a `_Float16`, which the
+  signature mapping has no Numba type for; every one of those functions
+  was rejected. `typing_lowering.hipdevicelib.hipextensions` now emits a
+  `_Float16` overload per function, which unwraps its arguments and
+  delegates, so HIP's semantics come along unchanged. This covers the
+  math (`hsin`, `hexp`, `hsqrt`, `hrcp`, …), the arithmetic including
+  the saturating and round-to-nearest variants, the ordered and
+  unordered predicates, `hmax`/`hmin` and their `_nan` forms, the
+  conversions in all four rounding modes in both directions, the bit
+  casts, the warp shuffles, and `hip.atomic.add` over a half array. The
+  conversions that return a half cannot be overloaded in C++, which does
+  not dispatch on the return type, so they carry a `NUMBA_HIP_RET_`
+  prefix that the stub renamer strips.
+* `__half2`, HIP's packed pair, has no Numba type and is left out, as
+  are `__ldca`, `__ldcg` and `__ldcs` over `__half*`, whose pointer
+  parameter is a load rather than an output.
+* **`hip.fp16`** gathers the 106 device functions that only exist for
+  halves, so the half API can be read in one place rather than found
+  among the stubs `numba.hip` carries. Membership is a rule: a stub
+  joins when a half appears in one of its signatures and its name is not
+  shared with the other element types, which keeps `fma`, `pow`, the
+  shuffles and the cached loads where the other dtypes find them.
+  `fp16.hadd` is the half addition alone, where `hip.hadd` is still that
+  and the integer halving-add HIP spells the same way.
+* **Arithmetic stays half wide.** Numba core types `a + b` over two
+  halves by widening both to `float32`, so each operation cost a
+  `v_cvt_f32_f16` pair. Add, subtract, multiply, divide and the six
+  comparisons are now typed and lowered over `float16` directly and emit
+  `v_add_f16` and friends. Values do not move for add, subtract and
+  multiply: `float32` holds the exact result of a half operation, so the
+  old path already rounded once.
+* The user guide has a half precision section, and
+  `hip_fp16_math_funcs` and the commented-out block that would have
+  linked a `cpp_function_wrappers.cu` of half wrappers into every kernel
+  are gone — the device library supplies them.
+* **The mask-taking warp primitives work.** `shfl_sync`,
+  `shfl_up_sync`, `shfl_down_sync`, `shfl_xor_sync`, `all_sync`,
+  `any_sync`, `ballot_sync`, `match_any_sync`, `match_all_sync` and the
+  masked `syncwarp` are callable, 93 signatures in all. None of them
+  was reachable before: HIP declares the whole family as C++ function
+  templates, and the header parser takes only `FUNCTION_DECL` cursors,
+  so every one of them was skipped. `hipextensions` now emits a
+  non-template overload per instantiation that delegates to the
+  template, which keeps HIP's own mask handling — including
+  `__hip_adjust_mask_for_wave32`, without which a 64-bit mask names the
+  wrong lanes on RDNA and CDNA5.
+* The shuffles carry both arities, `(mask, value, lane)` and
+  `(mask, value, lane, width)`, over `int`, `unsigned int`, `long`,
+  `unsigned long`, `long long`, `unsigned long long`, `float`, `double`
+  and `_Float16`. The matches cover the same types bar `_Float16`,
+  which HIP's `static_assert` excludes.
+  `match_all_sync` returns a `(mask, predicate)` pair.
+* **`eq_sync`** is written here rather than derived: HIP declares no
+  `__eq_sync`, so it is spelled as `__all_sync(mask, p) ||
+  !__any_sync(mask, p)`.
+* The user guide has a warp-level primitives section, with a wave
+  reduction that keeps the partial sums in registers. It also records
+  the two ways HIP differs from CUDA here: the mask is 64 bits wide,
+  and it has to name every lane that is executing, so a narrow mask
+  from a converged wave aborts the kernel rather than leaving the other
+  lanes alone.
+* The all-lanes mask in the user guide and its examples is derived from
+  the device's wave size, `(1 << WARP_SIZE) - 1`, instead of being
+  written as `0xFFFFFFFFFFFFFFFF`. The mask stays a 64-bit value, but on
+  wave32 GPUs (RDNA, CDNA5) `syncwarp` checks it against the ballot of
+  the executing lanes and aborts on bits beyond the wave; the shuffles,
+  votes and matches ignore the upper half. The warp-sync, half-shuffle,
+  asm-inspection and code-object-metadata tests no longer assume a
+  wave64 gfx9 target.
+* The README's limitation list no longer claims that tuple and array
+  atomics and half precision are missing. They landed in 0.2.0 and
+  0.3.0.
+* **`print` works inside a kernel.** Integers, floats
+  of every width including `float16`, string literals and booleans are
+  printable. A bool reads as `True` rather than as `1`, which is how
+  Python and the CPU target print one and which Numba CUDA raises on.
+* **`hip.printf(fmt, *args)`** takes an explicit format, for the field
+  width, precision or hexadecimal that `print` cannot give. Numba CUDA
+  has no equivalent. The format has to be a literal, since HIP appends
+  it as bytes and wants its length; a runtime string is a
+  `RequireLiteralValue` at compile time rather than a device-side
+  `strlen`. Arguments are passed as C passes them, so a bool prints as
+  `0` or `1` under `%d`.
+* HIP's device printf is a hostcall rather than one call taking a
+  buffer, the way CUDA's `vprintf` is: `__ockl_printf_begin` opens a
+  message, one append per piece threads a descriptor through it, and
+  the append flagged last is what sends it. A kernel cannot call those
+  OCKL functions by name -- COMGR internalises them into the device
+  library and `-O3` inlines them away -- so `hipextensions` adds three
+  `extern "C"` wrappers compiled alongside them. Nothing new is linked
+  in, and because the parser ignores `extern "C"` definitions the
+  wrappers stay out of `hip.*` and out of the device function overview.
+* **`print` has no 32-item limit.** Numba CUDA caps it, because CUDA's
+  `vprintf` takes a single argument buffer, and prints the raw format
+  string with a warning past the cap. HIP appends one piece at a time,
+  so 33 items format like any other count.
+* A string argument is appended as bytes rather than as a pointer, so a
+  `%s` never has the host dereference device memory.
+* The user guide has a printing section, and `Device code printf` is
+  gone from the README's limitation list.
+* **A kernel compiled with `debug=True` reports the exceptions it
+  raises.** The machinery was inherited from Numba CUDA but commented
+  out: `debug=True` raised a bare `NotImplementedError` and
+  `lineinfo=True` died with `module 'numba.core.debuginfo' has no
+  attribute 'finalize'`. An exception now reaches the host naming the
+  function, the source line and the raising thread, and a division by
+  zero is a `ZeroDivisionError` instead of an `inf`. Without
+  `debug=True` nothing changes: the raise is compiled away, as before.
+* Getting the status to the host needed more than Numba CUDA does. The
+  kernel wrapper writes it into module globals that nothing on the
+  device reads, so COMGR internalised them and deleted the stores with
+  them, and the symbol the host asked for was missing from the code
+  object. They now look the way clang renders a `__device__` variable:
+  global address space, protected visibility, and
+  `externally_initialized`. llvmlite cannot print that last keyword, so
+  `numbacompat` adds it to the textual IR alongside the other AMDGPU
+  fix-ups. Numba CUDA has the same oversight, which is why its own
+  exception tests skip under LTO.
+* The host reads the status back on the launch stream. A
+  non-blocking stream does not wait for the null stream, so the status
+  was read before the kernel finished and the exception was lost.
+* Because the globals now survive, they are emitted only when `debug`
+  is on. Otherwise every kernel would carry seven exported symbols it
+  never uses.
+* **`lineinfo=True` emits a line table** into the code object, which is
+  what a profiler correlates program-counter samples against.
+  `debug=True` emits the full DWARF `rocgdb` needs.
+* **`opt=False` reaches the backend.** It stopped at the mid-end: the
+  code object compiler was always asked for `-O3`, so a kernel compiled
+  for debugging was optimized anyway. The two places that built the
+  option dict also hardcoded level 3 and ignored `NUMBA_HIP_OPT_LEVEL`.
+  No `-g` is passed; the debug info travels in the IR, which COMGR
+  keeps either way.
+* **`NUMBA_HIP_DEBUGINFO`** makes `debug=True` the default. It was the
+  last option without a `NUMBA_HIP_*` name, read from
+  `NUMBA_CUDA_DEBUGINFO`, which still works as a fallback.
+* The `debug=True with opt=True` warning claimed HIP does not support
+  the combination and may crash. It does not: exceptions are reported
+  at any optimisation level. The message now says what is true, that
+  the debug info then describes optimized code.
+* The user guide has a debugging section, and runtime kernel debugging
+  is gone from the README's limitation list. Bounds checking takes its
+  place, and an exception raised in a separately compiled `device=True`
+  function is still not reported properly, as upstream.
+* **Cooperative groups.** `hip.cg.this_grid().sync()` waits for every
+  thread in the grid, not just the block, which clears the last entry
+  Numba CUDA has and Numba HIP did not. The type, its data model and the
+  launch detection were all in the tree already, commented out.
+* The barrier is `__ockl_grid_sync`. HIP spells it
+  `cooperative_groups::this_grid().sync()`, a C++ class template the
+  parser skips, and the OCKL function itself the HIPRTC header stream
+  does not declare, so neither spelling reached the stub tree. As with
+  printf, `hipextensions` compiles an `extern "C"` wrapper alongside the
+  device library -- COMGR internalises OCKL and `-O3` inlines it away,
+  so a kernel cannot call it by name. The wrapper stays out of `hip.*`
+  and out of the device function overview.
+* **A kernel that syncs the grid is launched cooperatively**, decided by
+  looking for the wrapper call in the kernel's own LLVM IR. There is no
+  decorator argument and the kernel compiles the same either way. Numba
+  CUDA reads the same thing off the assembly; the IR is already in hand
+  here, so nothing extra is compiled to find out. Unlike CUDA there is
+  no device runtime to link in, because the barrier comes from OCKL,
+  which every kernel links anyway.
+* Since a cooperative launch requires every block to be resident,
+  `max_cooperative_grid_blocks` on the compiled kernel says how many the
+  device will hold. It was already there, unreachable. A larger grid
+  raises `hipErrorCooperativeLaunchTooLarge` at launch.
+* A device that cannot launch cooperatively now fails at compile time
+  saying so, rather than at launch with `hipErrorInvalidValue`. The
+  launch checks again, for a kernel loaded from the cache or launched on
+  another device.
+* **Beyond Numba CUDA**: `hip.cg.this_thread_block()` gives the block as
+  a group, whose `sync` is `syncthreads` and so needs no cooperative
+  launch, and both groups carry `size()` and `thread_rank()`, matching
+  the C++ `thread_group` API. The partitioned groups,
+  `tiled_partition` and `coalesced_threads`, are in neither.
+* The user guide has a cooperative groups section.
+* **`hip-python-interop` is no longer a dependency.** Numba HIP goes to
+  `rocm.bindings.{hip,hiprtc}` directly. The wheel itself stays, and so
+  do its own tests; only numba-hip's need for it is gone.
+* `hipdrv` is a fork of Numba's `cudadrv`, which speaks the driver API,
+  so the 66 function call sites and the 17 CU-named types and enums were
+  rewritten to their `hip*` spellings rather than translated at runtime.
+* The `cu*` and `cuda*` translation survives as a resolver, so a caller
+  still asking for `cuMemAlloc` gets `hipMalloc`. Only the name is
+  translated; the HIP function may take other arguments. It reads
+  `hipdrv/cudanames.py`, 1228 names generated from hipify-perl, mostly
+  the HIP driver API, with the cuTENSOR, cuFile, cuComplex and OpenGL
+  names left out. `tools/generate-numba-hip-cudanames.py` refreshes it
+  after a ROCm bump, reads the hipify-perl of ROCm 10.0 and of 10.1 on,
+  and takes `--check`, which compares the table and not the header. No
+  CI job runs it yet. hipify carries the enum members too, which is the
+  part that would otherwise need guessing, so `Device.__getattr__` goes
+  through the same table.
+* An unknown name now fails at the lookup with `AttributeError`, where
+  before it returned `None` and failed at the call.
+* `driver.CUdeviceptr` is now `driver.DevicePointer`. It aliases
+  `Pointer`, the base that `hipDeviceptr_t` and the `DeviceArray` of a
+  `hipMalloc` both derive from, which is neither `CUdeviceptr` nor what
+  the call sites constructing a `hipDeviceptr_t` meant by it.
+  `driver.CUdeviceptr` still works for this release, with a
+  `DeprecationWarning`.
+* HIPRTC calls are checked against `HIPRTC_SUCCESS`, and only a HIP
+  `hipErrorNotInitialized` looks for a fork. `HIPRTC_ERROR_INVALID_INPUT`
+  has the same value and was reported as a fork after one.
+* Linking a missing file says so; HIPRTC reports it as a generic error.
+* A HIP runtime the bindings cannot load makes `hip.is_available()`
+  return `False` instead of raising.
+* Pinned host memory comes from `hipHostMalloc` rather than the
+  deprecated `hipHostAlloc`.
+* **Three paths that could not have worked are fixed.** `cache_config`
+  read its flags off the wrong enum and called a function the interop
+  never provided; `can_access_peer` wrapped the peer ordinal in a type
+  the interop does not define; and the `Linker` fallback, reached only
+  when COMGR cannot compile bitcode, is HIPRTC-shaped rather than
+  HIP-shaped. None was covered, which is how they stayed broken. All
+  three are now, the last by forcing the fallback.
+* Verified two ways beyond the suite: every `cuda` import hard-blocked,
+  and the wheel physically absent. 378 tests pass either way. The first
+  is now a test, which runs a kernel in a subprocess with `cuda.*`
+  blocked.
+* The ctypes driver backend and `NUMBA_HIP_RUNTIME` are gone. The HIP
+  Python bindings are the only backend. `pose_as_cuda` still sets
+  `CUDA_USE_NVIDIA_BINDING` for hipMM.
+* `CUDA_USE_NVIDIA_BINDING` stays. It is a Numba *core* flag that hipMM
+  reads and has nothing to do with the interop wheel.
+* The binding constraints stay `>=7.2.3`, a floor and no ceiling. A
+  pin to one ROCm line would lock out 10.0.1 and 10.1, and CI, which
+  builds the bindings for the ROCm it runs on, could not install
+  numba-hip next to them. Every HIP and HIPRTC symbol Numba HIP resolves
+  is present in the earliest published `rocm-bindings-*`, 10.0.0.0.1.0.
+  The README says how to get the bindings matching the installed ROCm.
+* `numba>=0.58,<0.64` is now `numba>=0.59,<0.69`. The suite passes on
+  0.59.1, 0.60.0, 0.61.2, 0.62.1, 0.63.1, 0.64.0, 0.65.1, 0.66.0, 0.67.0
+  and 0.68.0. 0.58.1 publishes no CPython 3.12 wheel, so it was not
+  re-run and the floor moves to 0.59. 0.68.0 is also the first Numba
+  with Python 3.15 wheels.
+* **`vectorize` and `guvectorize` accept `target="hip"`.** Numba's
+  ufunc registries knew only `cpu`, `parallel` and `cuda`, so they
+  raised `Unsupported target: hip`.
+* **A kernel loaded from the on-disk cache is a kernel again.**
+  With `cache=True`, a new process failed with `Missing entry_name`:
+  the `device` flag was not stored and the library came back as a
+  device function. A reloaded kernel now skips COMGR and linking. A
+  cache entry written before the flag was stored rebuilds as a kernel.
+* **Assigning to a non-contiguous device slice no longer faults.**
+  The offsets came from NumPy, and `hipDeviceptr_t` read a NumPy
+  integer as a host buffer address.
+* **A device function called with `*args`, a keyword argument or an
+  omitted default compiles.** The argument types were not folded the
+  way Numba core folds them, which failed with `Signature mismatch`.
+  Numba 0.68's `min()` hit it inside `guvectorize` kernels.
+* `inspect_asm` on a device function returns its AMD GPU assembly,
+  lowered without the HIP device library, so calls into it stay calls.
+  It is a standalone view, not the code inlined into a kernel.
+  `disassemble=True` raises for a device function, which has no code
+  object.
+* `inspect_asm` lowers at the kernel's optimization level, so it shows
+  the code that is launched. `inspect_asm(disassemble=True)` after
+  `inspect_asm()` returns the disassembly rather than the cached
+  lowered assembly.
+* `inspect_sass` on a kernel returns its assembly. It passed the
+  dispatcher on as the signature. On a device function it raises
+  `Cannot inspect SASS of a device function`.
+* The linked LLVM caches always hold bitcode; `to_bc` only decides
+  whether the result is converted to text. With
+  `NUMBA_HIP_MIDEND_OPT=1`, linked IR with the device library requested
+  after IR without it now goes through clean-up and optimization too.
+* **Kernel clean-up takes about 31 ms instead of 93 ms.**
+  `amdgpu.clean_up_kernel_module` runs LLVM's `globaldce` pass on the
+  in-memory module instead of filtering its IR text line by line. It
+  also drops unused globals, such as device-library lookup tables, and
+  now needs the AMD GPU target ID (`amdgpu_arch`). Globals with external
+  linkage, such as the `debug=True` status globals, are kept. A kernel
+  without protected visibility raises `ValueError`.
+* `amdgpu.iter_functions` is public.
+* **Opt-in LLVM code generation backend.** With
+  `NUMBA_HIP_CODEGEN_BACKEND=llvm`, an LLVM AMDGPU target machine
+  (`numba.hip.amdgpu.codegen`) optimizes and emits the code in memory;
+  only the final link goes through AMD COMGR. An uncached code object
+  takes about 11 ms instead of 17 ms, and the code objects match
+  COMGR's. COMGR (`"comgr"`) stays the default, because its cache is
+  shared with other COMGR clients such as jitify. `amdgpu.backend()`
+  returns the selected backend. The backend is part of the on-disk
+  kernel cache key, so switching it recompiles.
+* **Breaking:** `numba.hip.util.comgrutils` is now
+  `numba.hip.amdgpu.comgr`, without a forwarding module. It gains
+  `link_relocatable_to_executable`.
+* `AMDGPUTargetMachine` can be used from several threads: each target
+  machine serializes the LLVM calls that use it.
+* Twelve tests the suite skipped run again on gfx90a.
+
+# numba-hip 0.2.3 (2 Dec 2026)
+
+* Find the device IR embedded by ROCm 10.2+ clang (LLVM 24), which names
+  AMD GPU triples per processor, e.g. `amdgpu9.0a-amd-amdhsa` instead of
+  `amdgcn-amd-amdhsa`.
+* Key `ISA_INFOS` by COMGR's `Processor` instead of stripping
+  `amdgcn-amd-amdhsa--` from the ISA name.
+
+# numba-hip 0.2.2 (25 Nov 2026)
+
+* Link device IR from host modules built by clang's new offload driver
+  (`-fgpu-rdc -S -emit-llvm`), which embed the device code as an offload
+  binary in `.llvm.offloading` instead of a Clang offload bundle.
+* **Breaking:** AMD GPU target IDs follow LLVM's `TargetID` rules.
+  * A feature set to `+` or `-` must match the request; an unset one
+    matches either.
+  * Preference: equivalent, then specific, then generic; the first entry
+    wins, as in CLR.
+  * The supported processors, generic ones included, and their
+    `xnack`/`sramecc` settings are those of the installed ROCm (COMGR).
+    Legacy names such as `tahiti` are rejected.
+  * The processors that a generic processor covers come from
+    `amdgpu_generic_families`, generated from LLVM by
+    `ci/internal/generate-amdgpu-generic-families.py`.
+  * Entries for processors that COMGR does not know are skipped.
+  * An unsupported `HIPDeviceLib` architecture raises `ValueError` instead
+    of `AttributeError`.
+* **Breaking:** `numba.hip.amdgpu`, the ROCm LLVM compiler backend for AMD
+  GPUs, replaces `numba.hip.amdgcn` and `numba.hip.util.llvmutils`.
+  * Submodules: `io`, `link`, `cleanup`, `offload`, `targetmachine`,
+    `amdgpu_generic_families`.
+  * The public functions and classes of all submodules are re-exported,
+    e.g. `numba.hip.amdgpu.canonical_amdgpu_target_id`.
+  * `hipdevicelib.get_llvm_module` is removed; linking cached IR to the
+    device library no longer raises `AttributeError`.
+  * `DATA_LAYOUT` becomes `ABI_DATA_LAYOUT`: the type sizes and alignments
+    that lowering uses. They are hard-coded and the same for all supported
+    GPUs and ROCm versions. Modules still get the arch's full layout.
+* **Breaking:** `NUMBA_HIP_DEFAULT_ARCH_WITH_FEATURES` is removed and ignored.
+  Numba always requests the device's full target ID (e.g.
+  `gfx90a:sramecc+:xnack-`), and kernels, the HIP device library, its cache
+  file and the LLVM target machine carry it. Dependencies built for the
+  processor only, or with the device's settings, link. One built with an
+  opposite setting is rejected.
+
+# numba-hip 0.2.1 (31 Jul 2026)
+
+* **Windows support.** `numba.hip` compiles and runs kernels on Windows.
+  The HIP runtime and clang's resource directory are resolved through
+  `rocm.bindings.util.paths` instead of hand-built Unix paths, which also
+  lets a wheel-only install (no ROCm tree) find the runtime at all; the
+  libclang directory override looks for the DLL names; the cache
+  directory falls back to the account name where `os.getuid()` does not
+  exist; the device-library wrappers are parsed against an
+  Itanium-mangling target, since device code is Itanium-mangled whatever
+  the host is; and hipRTC program names are derived from the dependency
+  rather than passed a full path with a drive letter. Requires a
+  `rocm-bindings-compiler` built with `HIP_PYTHON_BUNDLE_LIBLLVM=ON`,
+  since kernels are compiled through the LLVM bindings.
+* `amdgcn.optimize_module` no longer runs the LLVM passes in a forked
+  child. It verifies the module with `LLVMVerifyModule` first — the same
+  defect the verifier would abort on is reported as a return value — so
+  the abort has no occasion to happen. An `LLVMOpaqueModule` argument is
+  optimized in place again, and the per-call interpreter start plus
+  bitcode round trip are gone (about 0.3 ms for a small module).
+* Adopt the PEP 621 src-layout (`src/numba/hip`), relocate the test
+  suite out of the importable package to the repo-root `tests/numba-hip`,
+  and fold the build/test scripts into the top-level `ci/internal`. The
+  unified `all_wheels` CMake target builds the `numba-hip` wheel, so
+  there is no separate numba-hip build stage.
+* Allow numba 0.63 (Python 3.14 support) and lower the binding floor to
+  ROCm 7.2.3.
+* Delegate libclang lookup to the shared `rocm.bindings` resolver.
+* Initialize the typing context lazily in the target descriptor.
+* `hipdrv/driver.py` replaces the deprecated context APIs with the
+  device-based model; `hipdevicelib` demotes allow-listed device-library
+  symbols to `linkonce_odr` and makes `_setup_libclang()` idempotent.
+* Documentation: README converted to Markdown, project URLs point at the
+  hip-python monorepo.
+
+# numba-hip 0.2.0 (30 May 2026)
+
+* **Hard cut to the new HIP Python bindings (ROCm 7.2.3+).** numba-hip now
+  requires `rocm-bindings-hip`, `rocm-bindings-compiler`, and
+  `hip-python-interop` `>=7.2.3` as core dependencies; the legacy
+  per-ROCm `[project.optional-dependencies]` extras (which pinned the
+  old `hip-python` / `hip-python-as-cuda` / `rocm-llvm-python`
+  packages) have been removed.
+* Migrate to the new binding namespaces: `rocm.bindings.*` (e.g.
+  `rocm.bindings.hip`, `rocm.bindings.hiprtc`), `rocm.comgr`, and
+  `rocm.bindings.util.types`.
+* Port `from hip import hiprtc` to `from rocm.bindings import hiprtc`,
+  and route the link-options helper through `rocm.bindings.hiprtc_pyext`
+  (the old `hiprtc.ext` shim no longer exists).
+* Remove legacy-binding compatibility duck typing in `hipdrv/driver.py`
+  and fix the undefined module-global `_hip` reference (now bound to
+  `rocm.bindings.hip`).
+
+# numba-hip 0.1.6 (09 Feb 2026)
+
+* Add fallback option to use AMD-SMI for UUID detection.
+* Extend ROCm support metadata with keys for ROCm 7.1.1 and 7.2.0.
+* Documentation: update tested GPUs and supported Numba versions.
+
+# numba-hip 0.1.5 (29 Jan 2026)
+
+## Bug Fixes
+
+* Fix `__array__()` method for NumPy 2.0 compatibility.
+* Add ROCm 7.2 data layout to `test_amdgcn`.
+
+# numba-hip 0.1.4 (09 Dec 2025)
+
+* Add Python 3.13 compatibility.
+* Vendor HIP sigutils and switch HIP modules to use it.
+* Move `devicefunc` and `dummyarray` into numba-hip.
+* hipdrv: remove `modulerepl*`, use local module files.
+* Documentation: extend support note with tested RDNA3/4 cards.
+* Developer tooling: add `license_verificator` to pre-commit hooks.
+
+## Bug Fixes
+
+* Fix HIPDispatcher specialization typing to use `typeof_pyval`.
+* tests(hipdrv): fix empty-slice assertions to validate array size.
+
+# numba-hip 0.1.3 (07 Oct 2025)
+
+* Compatiblity with ROCm 7.0.*.
+* Cleaner and shorter LLVM IR output, smaller code object sizes
+* HSA assembly inspection is now supported for specialized Numba HIP kernels
+
+## Bug Fixes
+
+* Remove non-kernel (device) function symbols from generated code object via 
+  visibility attribute.
+* Specify correct function attributes (only: target-cpu, target-features) for Numba HIP device functions
+  and kernels. Fix situation where no attributes were set for device function.
+  Fix that wrong attributes were assigned to kernel and device functions.
+
