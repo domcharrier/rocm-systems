@@ -75,6 +75,7 @@ common = [
     ".github/workflows/pr-merge-sync-patches*.yml",
     ".github/workflows/pr-org-label.yml",
     ".github/workflows/pre-formatting.yml",
+    ".github/workflows/python-bindings*.yml",
     ".github/workflows/resolve-ci-config-tests.yml",
     ".github/workflows/systems-pr-bot.yml",
     ".github/workflows/update-docs.yml",

@@ -1,0 +1,61 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Python bindings of the systems group (rocm-bindings-core, -hip, -systems,
+# hip-python, hip-python-interop, numba-hip): see python-bindings.yml.
+name: Python bindings (systems)
+
+on:
+  pull_request:
+    paths:
+      - 'projects/hip/include/**.h'
+      - 'projects/clr/hipamd/include/**.h'
+      - 'projects/hipfile/include/**.h'
+      - 'projects/roctracer/inc/**.h'
+      - 'projects/amdsmi/include/**.h'
+      - 'projects/rccl/src/nccl.h.in'
+      - 'bindings/python/**'
+      - '!bindings/python/rocm-bindings-compiler/**'
+      - '.github/workflows/python-bindings-systems.yml'
+      - '.github/workflows/python-bindings.yml'
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      generator-repo:
+        description: Repository of hip-python-generate (empty for the pinned one)
+        required: false
+        type: string
+      generator-ref:
+        description: Commit of hip-python-generate (empty for the pinned one)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bindings:
+    # Forks neither run it nor hold the App secrets.
+    if: github.repository_owner == 'ROCm'
+    uses: ./.github/workflows/python-bindings.yml
+    with:
+      group: systems
+      mode: ${{ github.event_name == 'pull_request' && 'report' || 'update' }}
+      header-paths: |
+        /projects/hip/include/
+        /projects/clr/hipamd/include/
+        /projects/hipfile/include/
+        /projects/roctracer/inc/
+        /projects/amdsmi/include/
+        /projects/rccl/src/nccl.h.in
+        /projects/rccl/makefiles/version.mk
+      generator-repo: ${{ inputs.generator-repo || '' }}
+      generator-ref: ${{ inputs.generator-ref || '' }}
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

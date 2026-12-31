@@ -23,3 +23,8 @@ here.
 
 The math library bindings, `rocm-bindings-libraries`, live in rocm-libraries
 under `bindings/python`.
+
+`python-bindings-systems.yml` checks the bindings against a pull request's
+changed headers, and a daily run opens a pull request that regenerates them.
+`python-bindings-compiler.yml` does the same for the compiler package when
+TheRock moves its amd-llvm pin.
