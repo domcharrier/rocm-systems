@@ -60,8 +60,8 @@ HIP_FULL_VERSION = "7.17.26434-0000000"
 # ---------------------------------------------------------------------------
 # Code-generation provenance (substituted at codegen time)
 # ---------------------------------------------------------------------------
-BASE_BRANCH = "feat/rocm-10.3-10.4-compat"
-BASE_REV = "4edba814"
+BASE_BRANCH = "feat/therock-export"
+BASE_REV = "a5c52edd"
 BASE_VERSION = "0.2.3"
 INTERFACEGEN_VERSION = "0.7"
 

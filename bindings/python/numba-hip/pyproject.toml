@@ -47,8 +47,8 @@ classifiers = [
 
 dependencies = [
     "numba>=0.59,<0.69",  # 0.59.1, 0.60.0, 0.61.2, 0.62.1, 0.63.1, 0.64.0, 0.65.1, 0.66.0, 0.67.0, 0.68.0
-    "rocm-bindings-hip>=7.2.3",
-    "rocm-bindings-compiler>=7.2.3",
+    "rocm-bindings-hip~=0.2.3",
+    "rocm-bindings-compiler~=0.2.3",
 ]
 
 [dependency-groups]
